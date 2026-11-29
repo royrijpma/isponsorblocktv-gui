@@ -22,7 +22,7 @@ CATEGORIES = ["sponsor", "selfpromo", "exclusive_access", "interaction",
               "intro", "outro", "preview", "filler", "music_offtopic", "hook"]
 PRESET_TAGS = ["latest", "close-ads-5s"]
 
-VERSION = "2026-11-21.23"
+VERSION = "2026-11-29.24"
 app = Flask(__name__)
 client = docker.from_env()
 file_lock = threading.Lock()
@@ -318,6 +318,23 @@ async def _control(sid, name, action, value):
     return ok
 
 
+# ---------- eigen instellingen van de GUI ----------
+SETTINGS_PATH = os.path.join(DATA_DIR, "gui_settings.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            return {"poll": True, **json.load(f)}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"poll": True}
+
+
+def gui_log(msg):
+    """Zet een regel over wat de GUI zelf bij een tv doet in het logvenster."""
+    handle_line(datetime.now().strftime("%Y-%m-%d %H:%M:%S,000") + " - GUI - INFO - " + msg, count=False)
+
+
 # ---------- online-status per tv (alleen lezen) ----------
 avail = {}
 
@@ -331,19 +348,31 @@ async def _check_all(devices):
         try:
             async with YtLoungeApi("iSponsorBlockTV-GUI") as api:
                 await api.pair_with_screen_id(sid, d.get("name"))
-                avail[sid] = await api.is_available()
+                now = await api.is_available()
+            if avail.get(sid) != now:
+                gui_log(f"Online-status {d.get('name')}: {'online' if now else 'offline'}")
+            avail[sid] = now
         except Exception:
             avail[sid] = None
 
 
 def availability_loop():
     import asyncio
+    was_on = None
     while True:
-        try:
-            asyncio.run(_check_all(read_config().get("devices", [])))
-        except Exception:
-            pass
-        time.sleep(30)
+        on = load_settings()["poll"]
+        if on != was_on:
+            gui_log("Online-controle " + ("aan (elke 30 s)" if on else "uit: de GUI vraagt niets meer aan YouTube"))
+            was_on = on
+        if on:
+            try:
+                asyncio.run(_check_all(read_config().get("devices", [])))
+            except Exception:
+                pass
+            time.sleep(30)
+        else:
+            avail.clear()
+            time.sleep(5)
 
 
 threading.Thread(target=availability_loop, daemon=True, name="availability").start()
@@ -520,6 +549,7 @@ def api_status():
         "devices": device_status(cfg),
         "logs": list(log_buffer)[-30:],
         "version": VERSION,
+        "settings": load_settings(),
         "collector": dict(collector_state, lines=len(log_buffer)),
         "paused": [{"screen_id": k, "name": v["device"].get("name"), "left": max(0, int(v["until"] - time.time()))}
                    for k, v in load_pause().items()],
@@ -596,6 +626,7 @@ def api_dev_info():
         dev = next((x for x in read_config().get("devices", []) if x.get("screen_id") == sid), None)
         if not dev:
             return jsonify({"ok": False, "message": "Tv niet gevonden in config."}), 404
+        gui_log(f"Model ophalen bij {dev.get('name')} (maakt een korte verbinding)")
         model = asyncio.run(_fetch_model(sid, dev.get("name")))
         with file_lock:
             info = load_info()
@@ -604,6 +635,20 @@ def api_dev_info():
         return jsonify({"ok": True, "message": f"Model: {model}"})
     except Exception as e:
         return jsonify({"ok": False, "message": str(e) or type(e).__name__}), 500
+
+
+@app.route("/api/settings", methods=["POST"])
+def api_settings():
+    d = request.get_json(force=True)
+    try:
+        with file_lock:
+            st = load_settings()
+            if "poll" in d:
+                st["poll"] = bool(d["poll"])
+            atomic_write(SETTINGS_PATH, st)
+        return jsonify({"ok": True, "message": "Online-controle " + ("aan." if st["poll"] else "uit.")})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
 
 
 @app.route("/api/devices/control", methods=["POST"])
@@ -617,6 +662,7 @@ def api_dev_control():
         dev = next((x for x in read_config().get("devices", []) if x.get("screen_id") == d.get("screen_id")), None)
         if not dev:
             return jsonify({"ok": False, "message": "Tv niet gevonden in config."}), 404
+        gui_log(f"Opdracht '{action}' naar {dev.get('name')}" + (f" ({d.get('value')})" if d.get("value") is not None and action == "volume" else ""))
         asyncio.run(_control(dev["screen_id"], dev.get("name"), action, d.get("value")))
         if action == "volume":
             with file_lock:
